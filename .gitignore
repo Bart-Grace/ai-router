@@ -1,0 +1,12 @@
+/gateway/vendor
+/gateway/node_modules
+/ai-service/.venv
+__pycache__/
+*.pyc
+.DS_Store
+.coverage
+.coverage.*
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.vscode/
