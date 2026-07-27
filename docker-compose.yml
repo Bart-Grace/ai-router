@@ -1,0 +1,165 @@
+name: ai-router
+
+x-ai-service-base: &ai-service-base
+  image: ai-router-ai-service:local
+  build: ./ai-service
+  env_file: [.env]
+
+x-gateway-base: &gateway-base
+  image: ai-router-gateway:local
+  build: ./gateway
+  env_file: [.env]
+
+services:
+  ollama:
+    image: ollama/ollama:0.32.2@sha256:c3886c198155aa7d45a29851100cc16f5d6ea6777d635ddd0597fe95874161af
+    restart: unless-stopped
+    environment:
+      OLLAMA_KEEP_ALIVE: "-1"  # Keeps the loaded model in RAM for the entire lifetime of the Ollama process
+    volumes:
+      - ollama-data:/root/.ollama
+    healthcheck:
+      test: ["CMD-SHELL", "ollama list || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+
+  ollama-pull:
+    image: ollama/ollama:0.32.2@sha256:c3886c198155aa7d45a29851100cc16f5d6ea6777d635ddd0597fe95874161af
+    environment:
+      OLLAMA_HOST: "http://ollama:11434"
+      OLLAMA_MODEL: "${OLLAMA_MODEL:-llama3.1:8b}"
+    entrypoint: ["/bin/sh", "/scripts/entrypoint.sh"]
+    volumes:
+      - ollama-data:/root/.ollama
+      - ./docker/ollama:/scripts:ro,z
+    depends_on:
+      ollama:
+        condition: service_healthy
+    restart: "no"
+
+  mailpit:
+    image: axllent/mailpit:v1.30.5@sha256:b868afa176bfd6cce2323ea316cd99ccad77915e51e595748f6d786700ecf109
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${MAILPIT_UI_PORT:-8025}:8025"
+    healthcheck:
+      test: ["CMD", "/mailpit", "readyz"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+
+  config-check:
+    <<: *ai-service-base
+    command: ["python", "-c", "import app.config"]
+    restart: "no"
+
+  ai-service:
+    <<: *ai-service-base
+    restart: unless-stopped
+    depends_on:
+      config-check:
+        condition: service_completed_successfully
+      ollama:
+        condition: service_healthy
+      ollama-pull:
+        condition: service_completed_successfully
+      mailpit:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:${AI_SERVICE_PORT:-8000}/healthz').status==200 else 1)"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 15s
+
+  mysql:
+    image: mysql:8.4@sha256:8dbcf531a03aade657e181b9cf2f1d1803ce621a1d55610cb44cb531ab7d7db6
+    restart: unless-stopped
+    command: --port=${DB_PORT:-3306}
+    environment:
+      MYSQL_DATABASE: ${DB_DATABASE:-gateway}
+      MYSQL_USER: ${DB_USERNAME:-gateway}
+      MYSQL_PASSWORD: ${DB_PASSWORD}
+      MYSQL_ROOT_PASSWORD: ${DB_ROOT_PASSWORD}
+    volumes:
+      - mysql-data:/var/lib/mysql
+      # initdb.d runs only on the FIRST initialization of the volume, so the test DB
+      # must be provisioned here in the base file — if it lived only in the dev overlay,
+      # a volume first created without the overlay would never get it
+      - ./docker/mysql/init-testing.sql:/docker-entrypoint-initdb.d/10-testing.sql:ro,z
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-P", "${DB_PORT:-3306}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
+  redis:
+    image: redis:7-alpine@sha256:e7723ff73d963f5cc6d9c4643ea3d989527a402a319239054e9472a7fb9219a2
+    restart: unless-stopped
+    command: ["redis-server", "--port", "${REDIS_PORT:-6379}"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "-p", "${REDIS_PORT:-6379}", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+
+  gateway-migrate:
+    <<: *gateway-base
+    command: ["php", "artisan", "migrate", "--force"]
+    depends_on:
+      mysql:
+        condition: service_healthy
+    restart: "no"
+
+  gateway:
+    <<: *gateway-base
+    restart: unless-stopped
+    ports:
+      - "${APP_PORT:-8080}:8080"
+    depends_on:
+      gateway-migrate:
+        condition: service_completed_successfully
+      ai-service:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "php", "-r", "exit(@file_get_contents('http://127.0.0.1:8080/up')!==false?0:1);"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+
+  gateway-worker:
+    <<: *gateway-base
+    restart: unless-stopped
+    command: ["php", "artisan", "queue:work", "redis", "--max-time=3600"]
+    healthcheck:
+      disable: true
+    depends_on:
+      gateway-migrate:
+        condition: service_completed_successfully
+      ai-service:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  gateway-scheduler:
+    <<: *gateway-base
+    restart: unless-stopped
+    command: ["php", "artisan", "schedule:work"]
+    healthcheck:
+      disable: true
+    depends_on:
+      gateway-migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+
+volumes:
+  ollama-data:
+  mysql-data:

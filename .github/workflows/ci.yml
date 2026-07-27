@@ -1,0 +1,105 @@
+name: ci
+on: [push, pull_request]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: ai-service
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: ai-service/requirements-dev.txt
+      - run: pip install -r requirements-dev.txt
+      - run: ruff check .
+      - run: mypy app evals tests conftest.py
+      - run: pytest
+      - run: python -c 'import json; from app.main import app; print(json.dumps(app.openapi(), ensure_ascii=False))' > openapi-ai-service.json
+        env:
+          AI_SERVICE_TOKEN: ci-export-only
+      - uses: actions/upload-artifact@v7
+        with:
+          name: openapi-ai-service
+          path: ai-service/openapi-ai-service.json
+
+  gateway:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: gateway
+    services:
+      mysql:
+        image: mysql:8.4@sha256:8dbcf531a03aade657e181b9cf2f1d1803ce621a1d55610cb44cb531ab7d7db6
+        env:
+          MYSQL_DATABASE: testing_gateway
+          MYSQL_USER: gateway_test
+          MYSQL_PASSWORD: gateway_test
+          MYSQL_ROOT_PASSWORD: root
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -uroot -proot"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.5"
+          coverage: none
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: gateway/package-lock.json
+      - uses: actions/cache@v6
+        with:
+          path: ~/.cache/composer/files
+          key: composer-${{ hashFiles('gateway/composer.lock') }}
+      - run: composer install --prefer-dist --no-progress --no-interaction
+      - run: npm ci
+      - run: vendor/bin/pint --test
+      - run: vendor/bin/phpstan analyse --no-progress --memory-limit=1G
+      - run: npm run typecheck
+      - run: npm run build
+      - run: php artisan test
+      - run: php artisan migrate --force
+        env:
+          DB_DATABASE: testing_gateway
+          DB_USERNAME: gateway_test
+          DB_PASSWORD: gateway_test
+      - run: php artisan scramble:export --path=openapi-gateway.json
+        env:
+          DB_DATABASE: testing_gateway
+          DB_USERNAME: gateway_test
+          DB_PASSWORD: gateway_test
+      - uses: actions/upload-artifact@v7
+        with:
+          name: openapi-gateway
+          path: gateway/openapi-gateway.json
+
+  lock:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: ai-service
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: ai-service/requirements.lock
+      - run: pip install --require-hashes -r requirements.lock

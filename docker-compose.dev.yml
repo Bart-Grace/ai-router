@@ -1,0 +1,12 @@
+services:
+  mysql:
+    ports:
+      - "127.0.0.1:${DB_PORT:-3306}:${DB_PORT:-3306}"
+
+  redis:
+    ports:
+      - "127.0.0.1:${REDIS_PORT:-6379}:${REDIS_PORT:-6379}"
+
+  ai-service:
+    ports:
+      - "127.0.0.1:${AI_SERVICE_PORT:-8000}:${AI_SERVICE_PORT:-8000}"
