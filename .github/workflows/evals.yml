@@ -1,0 +1,51 @@
+name: evals
+on:
+  workflow_dispatch:
+    inputs:
+      model:
+        description: "Ollama model to evaluate"
+        type: string
+        default: "llama3.1:8b"
+      limit:
+        description: "Case limit (empty = full set)"
+        type: string
+        default: ""
+
+jobs:
+  eval:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    defaults:
+      run:
+        working-directory: ai-service
+        shell: bash
+    env:
+      OLLAMA_MODEL: ${{ inputs.model }}
+      OLLAMA_BASE_URL: http://localhost:11434/v1
+      AI_SERVICE_TOKEN: eval-only
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements-dev.txt
+      - uses: actions/cache@v4
+        with:
+          path: ~/.ollama/models
+          key: ollama-${{ inputs.model }}
+      - run: curl -fsSL https://ollama.com/download/ollama-linux-amd64.tgz | sudo tar -zx -C /usr/local
+      - run: |
+          ollama serve &
+          for i in $(seq 1 30); do curl -sf http://localhost:11434/api/tags >/dev/null && break; sleep 1; done
+          ollama pull "$OLLAMA_MODEL"
+      - run: python -m evals.run ${LIMIT:+--limit "$LIMIT"} | tee eval-report.md
+        env:
+          LIMIT: ${{ inputs.limit }}
+      - run: cat eval-report.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: eval-report
+          if-no-files-found: error
+          path: |
+            ai-service/eval-report.md
+            ai-service/evals/results/*.json
